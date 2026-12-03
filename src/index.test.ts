@@ -165,7 +165,7 @@ describe("presence", () => {
   }
   it("pauses and comes back several times in one window", async () => {
     const h = house(); h.start(P); await h.set(true);
-    for (let i = 0; i < 2; i++) { await h.see(false); await go(20 * MIN); await h.see(true); }
+    for (let i = 0; i < 2; i++) { await h.see(false); await go(20 * MIN + 11_000); await h.see(true); await go(11_000); }
     expect(h.orders).toEqual(["OFF", "ON", "OFF", "ON"]);
   });
   it("a short absence changes nothing", async () => {
@@ -176,7 +176,7 @@ describe("presence", () => {
   it("switched off by hand, it is not relit by presence", async () => {
     const h = house(); h.start(P); await h.set(true); await h.set(false);
     await h.see(false); await h.see(true); await go(HOUR); expect(h.orders).toEqual([]);
-    await h.set(true); await h.see(false); await go(20 * MIN); await h.see(true); // paused, then back
+    await h.set(true); await h.see(false); await go(21 * MIN); await h.see(true); await go(11_000); // paused, then back
     await h.set(false); await h.see(false); await h.see(true); await go(HOUR);
     expect(h.orders).toEqual(["OFF", "ON"]);
   });
@@ -191,13 +191,46 @@ describe("presence", () => {
   });
   it("evening with nobody home: on, paused, relit at the return", async () => {
     const h = house({ occupied: true }); h.world.present = false; h.start({ ...P, everyEvening: true });
-    await go(6 * HOUR + 20 * MIN); expect(h.orders).toEqual(["ON", "OFF"]);
+    await go(6 * HOUR + 20 * MIN + 10_000); expect(h.orders).toEqual(["ON", "OFF"]);
     await go(HOUR); await h.see(true); expect(h.orders).toEqual(["ON", "OFF", "ON"]);
     await go(100 * MIN); expect(h.orders).toEqual(["ON", "OFF", "ON", "OFF"]);
   });
   it("retries a failed relight", async () => {
     const h = house(); h.start(P); await h.set(true); await h.see(false); await go(20 * MIN);
-    h.world.fail = true; await h.see(true); h.world.fail = false; await go(MIN); expect(h.world.on).toBe(true);
+    await go(MIN); h.world.fail = true; await h.see(true); h.world.fail = false; await go(MIN); expect(h.world.on).toBe(true);
+  });
+  it("an OFF by hand seconds after a relight is kept", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.see(false); await go(21 * MIN); await h.see(true);
+    await go(4000); await h.set(false); await go(HOUR); expect(h.orders).toEqual(["OFF", "ON"]);
+  });
+  it("a relight in flight at the deadline does not open a new window", async () => {
+    const h = house(); h.world.lag = 3000; h.start(P); await h.set(true); await h.see(false);
+    await go(3 * HOUR - 1000); await h.see(true); await go(MIN); expect(h.world.on).toBe(false);
+    await go(4 * HOUR); expect(h.orders).toEqual(["OFF", "ON", "OFF"]);
+  });
+  it("a relight in flight at season end is still switched off", async () => {
+    vi.setSystemTime(new Date(2027, 0, 3, 23, 0));
+    const h = house(); h.world.lag = 3000; h.start(P); await h.set(true); await h.see(false);
+    await go(HOUR - 1000); await h.see(true); await go(5 * MIN); expect(h.world.on).toBe(false);
+  });
+  it("stale reports after a relight do not extend the window", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.see(false); await go(21 * MIN); await h.see(true);
+    await go(2000); await h.set(false); await h.set(true);
+    await go(160 * MIN); expect(h.world.on).toBe(false);
+  });
+  it("18:00 during an unreported pause OFF still lights the evening", async () => {
+    const h = house({ occupied: true }); h.world.lag = 3000; h.start({ ...P, everyEvening: true });
+    await go(6 * HOUR - 20 * MIN - 1000); await h.set(true); await h.see(false);
+    await go(22 * MIN); expect(h.world.on).toBe(true);
+  });
+  it("an OFF reported failed but executed still counts as a pause", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.see(false); h.world.fail = true;
+    await go(20 * MIN); h.world.fail = false; await h.set(false); await go(MIN);
+    await h.see(true); expect(h.world.on).toBe(true);
+  });
+  it("a plug that never answers gets one order a minute at most", async () => {
+    const h = house(); h.start(P); await h.set(true); h.world.lag = 99 * HOUR;
+    await go(3 * HOUR + 10 * MIN); expect(h.orders.length).toBeGreaterThan(4); expect(h.orders.length).toBeLessThan(12);
   });
   it("a sensor that never reported switches nothing off", async () => {
     const h = house(); h.world.present = null; h.start(P); await h.set(true); await go(2 * HOUR); expect(h.orders).toEqual([]);
