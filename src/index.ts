@@ -3,7 +3,8 @@
 //
 // Between two dates (both included), and only then:
 //   1. whoever switched the light on, it goes off after `maxOn`;
-//   2. at `arrivalTime`, it goes on when a stay arrives that day.
+//   2. at `arrivalTime`, it goes on when a stay arrives that day — or, with
+//      `everyEvening`, when the property is occupied.
 //
 // One idempotent `tick()`, run on every state change and every minute. The
 // deadline lives in the instance state: neither a repeated ON nor a restart
@@ -45,7 +46,7 @@ interface RecipeSlotDef {
   id: string;
   name: string;
   description: string;
-  type: "zone" | "equipment" | "duration" | "time" | "text";
+  type: "zone" | "equipment" | "duration" | "time" | "text" | "boolean";
   required: boolean;
   defaultValue?: unknown;
   constraints?: { equipmentType?: string | string[]; crossZone?: boolean; includeDescendants?: boolean };
@@ -140,6 +141,14 @@ export function createRecipe() {
       defaultValue: DEFAULT_ARRIVAL_TIME,
     },
     {
+      id: "everyEvening",
+      name: "Every evening of the stay",
+      description: "Also on at that time every evening the property is occupied",
+      type: "boolean",
+      required: false,
+      defaultValue: false,
+    },
+    {
       id: "seasonStart",
       name: "First day",
       description: "First day of the season, YYYY-MM-DD",
@@ -171,7 +180,8 @@ export function createRecipe() {
           light: { name: "Lumière", description: "L'illumination, ou la prise qui l'alimente" },
           maxOn: { name: "Durée maximale", description: "Éteinte au bout de ce délai, qui que ce soit qui l'allume" },
           stays: { name: "Séjours", description: "Équipement « Séjours » de guestFlow, pour l'allumage le soir d'une arrivée" },
-          arrivalTime: { name: "Allumage le soir d'arrivée", description: "Heure d'allumage le jour d'une arrivée" },
+          arrivalTime: { name: "Heure d'allumage", description: "Heure d'allumage le jour d'une arrivée" },
+          everyEvening: { name: "Chaque soir du séjour", description: "Allumée aussi à cette heure chaque soir où le logement est occupé" },
           seasonStart: { name: "Premier jour", description: "Premier jour de la saison (AAAA-MM-JJ)" },
           seasonEnd: { name: "Dernier jour", description: "Dernier jour de la saison, compris (AAAA-MM-JJ)" },
         },
@@ -198,6 +208,9 @@ export function createRecipe() {
         if (!stays.dataBindings.some((b) => b.alias === "arrival")) {
           throw new Error(`"${stays.name}" has no "arrival" data`);
         }
+        if (params.everyEvening === true && !stays.dataBindings.some((b) => b.alias === "occupied")) {
+          throw new Error(`"${stays.name}" has no "occupied" data`);
+        }
       }
       if (params.arrivalTime && !isTime(params.arrivalTime)) throw new Error("Arrival time must be HH:MM");
       if (!isDay(params.seasonStart) || !isDay(params.seasonEnd)) {
@@ -211,6 +224,7 @@ export function createRecipe() {
       const staysId = params.stays ? String(params.stays) : null;
       const maxOnMs = ctx.helpers.parseDuration(params.maxOn || DEFAULT_MAX_ON);
       const arrivalTime = isTime(params.arrivalTime) ? params.arrivalTime : DEFAULT_ARRIVAL_TIME;
+      const everyEvening = params.everyEvening === true;
       const seasonStart = String(params.seasonStart);
       const seasonEnd = String(params.seasonEnd);
 
@@ -262,13 +276,15 @@ export function createRecipe() {
         return expires;
       }
 
-      /** Does a stay arrive today, at the hour or within the catch-up after it? */
-      function arrivalDue(now: Date): boolean {
+      /** Is this a guest evening, at the hour or within the catch-up after it? */
+      function eveningDue(now: Date): boolean {
         if (!staysId || ctx.state.get("arrivalDoneOn") === localDay(now)) return false;
         const [h, m] = arrivalTime.split(":").map(Number);
         const late = now.getHours() * 60 + now.getMinutes() - (h * 60 + m);
         if (late < 0 || late >= CATCH_UP_MIN) return false;
-        const raw = ctx.equipmentManager.getByIdWithDetails(staysId)?.dataBindings.find((b) => b.alias === "arrival")?.value;
+        const data = ctx.equipmentManager.getByIdWithDetails(staysId)?.dataBindings;
+        if (everyEvening && data?.find((b) => b.alias === "occupied")?.value === true) return true;
+        const raw = data?.find((b) => b.alias === "arrival")?.value;
         if (typeof raw !== "string" || !raw) return false;
         const arrival = new Date(raw);
         return !Number.isNaN(arrival.getTime()) && localDay(arrival) === localDay(now);
@@ -298,10 +314,10 @@ export function createRecipe() {
         }
         ctx.state.set("inSeason", true);
 
-        if (arrivalDue(now)) {
+        if (eveningDue(now)) {
           if (on === true || (await send(true))) {
             ctx.state.set("arrivalDoneOn", today);
-            ctx.log(on === true ? "Soir d'arrivée — déjà allumée" : "Soir d'arrivée — allumée");
+            ctx.log(on === true ? "Soir de séjour — déjà allumée" : "Soir de séjour — allumée");
           }
           if (on !== true) return; // the state change brings us back
         }

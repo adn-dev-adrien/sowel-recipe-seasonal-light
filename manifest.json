@@ -2,7 +2,7 @@
   "id": "seasonal-light",
   "type": "recipe",
   "name": "Seasonal light",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A seasonal light (Christmas tree, garland): never on longer than a set time whoever switched it on, switched on by itself the evening guests arrive, inert outside its season.",
   "icon": "TreePine",
   "repo": "adn-dev-adrien/sowel-recipe-seasonal-light",
