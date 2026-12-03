@@ -7,8 +7,8 @@ const PARAMS = {
   seasonStart: "2026-12-03", seasonEnd: "2027-01-03",
 };
 
-function house(opts: { on?: boolean; arrival?: string } = {}) {
-  const world = { on: opts.on ?? false, arrival: opts.arrival ?? "", fail: false };
+function house(opts: { on?: boolean; arrival?: string; occupied?: boolean } = {}) {
+  const world = { on: opts.on ?? false, arrival: opts.arrival ?? "", occupied: opts.occupied ?? false, fail: false };
   const state = new Map<string, unknown>();
   const handlers = new Set<(e: Record<string, unknown>) => void>();
   const orders: unknown[] = [];
@@ -19,7 +19,7 @@ function house(opts: { on?: boolean; arrival?: string } = {}) {
       getByIdWithDetails: (id: string) => id === "tree"
         ? { name: "Sapin", type: "light_onoff", dataBindings: [{ alias: "state", category: "light_state", value: world.on }], orderBindings: [{ alias: "state", category: "light_toggle" }] }
         : id === "stays"
-          ? { name: "Séjours", type: "sensor", dataBindings: [{ alias: "arrival", value: world.arrival }], orderBindings: [] }
+          ? { name: "Séjours", type: "sensor", dataBindings: [{ alias: "arrival", value: world.arrival }, { alias: "occupied", value: world.occupied }], orderBindings: [] }
           : null,
     },
     zoneManager: { getById: (id: string) => (id === "z" ? {} : null) },
@@ -109,6 +109,36 @@ describe("arrival evening", () => {
   it("retries a failed ON", async () => {
     const h = house({ arrival: "2026-12-10T16:00:00+01:00" }); h.start(); h.world.fail = true;
     await go(6 * HOUR); h.world.fail = false; await go(60_000); expect(h.world.on).toBe(true);
+  });
+});
+
+describe("every evening of the stay", () => {
+  const EVERY = { ...PARAMS, everyEvening: true };
+  const DAY = 24 * HOUR;
+  it("goes on each evening while occupied, off 3 h later, and stops on departure day", async () => {
+    const h = house({ arrival: "2026-12-09T16:00:00+01:00", occupied: true }); h.start(EVERY);
+    await go(DAY); expect(h.orders).toEqual(["ON", "OFF"]);
+    await go(DAY); expect(h.orders).toEqual(["ON", "OFF", "ON", "OFF"]);
+    h.world.occupied = false; h.world.arrival = "2026-12-20T16:00:00+01:00";
+    await go(DAY); expect(h.orders).toHaveLength(4);
+  });
+  it("still goes on the arrival evening when the guests are due after the hour", async () => {
+    const h = house({ arrival: "2026-12-10T20:00:00+01:00" }); h.start(EVERY);
+    await go(6 * HOUR); expect(h.orders).toEqual(["ON"]);
+  });
+  it("once an evening: an OFF in the catch-up window is respected", async () => {
+    const h = house({ arrival: "2026-12-09T16:00:00+01:00", occupied: true }); h.start(EVERY);
+    await go(6 * HOUR + 60_000); await h.set(false); await go(5 * HOUR);
+    expect(h.orders).toEqual(["ON"]);
+  });
+  it("off by default: a later evening of a stay stays dark", async () => {
+    const h = house({ arrival: "2026-12-09T16:00:00+01:00", occupied: true }); h.start();
+    await go(8 * HOUR); expect(h.orders).toEqual([]);
+  });
+  it("is inert after the season, even when occupied", async () => {
+    vi.setSystemTime(new Date(2027, 0, 4, 12));
+    const h = house({ arrival: "2027-01-03T16:00:00+01:00", occupied: true }); h.start(EVERY);
+    await go(8 * HOUR); expect(h.orders).toEqual([]);
   });
 });
 
