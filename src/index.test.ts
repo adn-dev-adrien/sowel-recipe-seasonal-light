@@ -8,7 +8,7 @@ const PARAMS = {
 };
 
 function house(opts: { on?: boolean; arrival?: string; occupied?: boolean } = {}) {
-  const world = { on: opts.on ?? false, arrival: opts.arrival ?? "", occupied: opts.occupied ?? false, fail: false };
+  const world = { on: opts.on ?? false, arrival: opts.arrival ?? "", occupied: opts.occupied ?? false, present: true as boolean | null, lag: 0, fail: false };
   const state = new Map<string, unknown>();
   const handlers = new Set<(e: Record<string, unknown>) => void>();
   const orders: unknown[] = [];
@@ -20,23 +20,26 @@ function house(opts: { on?: boolean; arrival?: string; occupied?: boolean } = {}
         ? { name: "Sapin", type: "light_onoff", dataBindings: [{ alias: "state", category: "light_state", value: world.on }], orderBindings: [{ alias: "state", category: "light_toggle" }] }
         : id === "stays"
           ? { name: "Séjours", type: "sensor", dataBindings: [{ alias: "arrival", value: world.arrival }, { alias: "occupied", value: world.occupied }], orderBindings: [] }
-          : null,
+          : id === "pir"
+            ? { name: "Présence", type: "sensor", dataBindings: [{ alias: "occupancy", category: "motion", value: world.present }], orderBindings: [] }
+            : null,
     },
     zoneManager: { getById: (id: string) => (id === "z" ? {} : null) },
     state: { get: (k: string) => state.get(k) ?? null, set: (k: string, v: unknown) => void state.set(k, v), delete: (k: string) => void state.delete(k) },
     log: () => {},
-    helpers: { parseDuration: (v: unknown) => parseInt(String(v), 10) * HOUR, formatDuration: (ms: number) => `${ms / HOUR}h` },
+    helpers: { parseDuration: (v: unknown) => parseInt(String(v), 10) * (String(v).endsWith("m") ? 60_000 : HOUR), formatDuration: (ms: number) => `${ms / HOUR}h` },
     dispatchOrder: async (_id: string, _a: string, value: unknown) => {
       orders.push(value);
       if (world.fail) return { success: false, error: "offline" };
-      world.on = value === "ON";
-      emit();
+      const apply = () => { world.on = value === "ON"; emit(); };
+      if (world.lag) setTimeout(apply, world.lag); else apply();
       return { success: true };
     },
   } as unknown as RecipeContext;
   const set = async (on: boolean) => { world.on = on; emit(); await vi.advanceTimersByTimeAsync(0); };
+  const see = async (present: boolean | null) => { world.present = present; handlers.forEach((x) => x({ equipmentId: "pir", alias: "occupancy" })); await vi.advanceTimersByTimeAsync(0); };
   const start = (p: Record<string, unknown> = PARAMS) => createRecipe().createInstance(p, ctx);
-  return { world, state, orders, ctx, set, start };
+  return { world, state, orders, ctx, set, see, start };
 }
 
 const go = (ms: number) => vi.advanceTimersByTimeAsync(ms);
@@ -142,6 +145,65 @@ describe("every evening of the stay", () => {
   });
 });
 
+describe("presence", () => {
+  const MIN = 60_000;
+  const P = { ...PARAMS, presence: "pir", absence: "20m" };
+  for (const lag of [0, 3000]) {
+    it(`off after 20 min alone, on again with them, off at the first window's end (lag ${lag})`, async () => {
+      const h = house(); h.world.lag = lag; h.start(P); await h.set(true);
+      await go(30 * MIN); await h.see(false);
+      await go(19 * MIN); expect(h.orders).toEqual([]);
+      await go(MIN + lag); expect(h.orders).toEqual(["OFF"]);
+      await go(40 * MIN); expect(h.orders).toEqual(["OFF"]);
+      await h.see(true); await go(lag); expect(h.orders).toEqual(["OFF", "ON"]);
+      await go(89 * MIN); expect(h.world.on).toBe(true);
+      await go(2 * MIN); expect(h.world.on).toBe(false);
+      await h.see(false); await h.see(true); await go(5 * HOUR);
+      expect(h.world.on).toBe(false);
+      expect(h.orders.filter((o) => o === "ON")).toHaveLength(1);
+    });
+  }
+  it("pauses and comes back several times in one window", async () => {
+    const h = house(); h.start(P); await h.set(true);
+    for (let i = 0; i < 2; i++) { await h.see(false); await go(20 * MIN); await h.see(true); }
+    expect(h.orders).toEqual(["OFF", "ON", "OFF", "ON"]);
+  });
+  it("a short absence changes nothing", async () => {
+    const h = house(); h.start(P); await h.set(true);
+    await h.see(false); await go(15 * MIN); await h.see(true); await h.see(false); await go(15 * MIN);
+    expect(h.orders).toEqual([]);
+  });
+  it("switched off by hand, it is not relit by presence", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.set(false);
+    await h.see(false); await h.see(true); await go(HOUR); expect(h.orders).toEqual([]);
+    await h.set(true); await h.see(false); await go(20 * MIN); await h.see(true); // paused, then back
+    await h.set(false); await h.see(false); await h.see(true); await go(HOUR);
+    expect(h.orders).toEqual(["OFF", "ON"]);
+  });
+  it("a return after the window does not relight", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.see(false);
+    await go(3 * HOUR + MIN); await h.see(true); await go(HOUR); expect(h.orders).toEqual(["OFF"]);
+  });
+  it("survives a restart while paused", async () => {
+    const h = house(); const a = h.start(P); await h.set(true); await h.see(false); await go(21 * MIN); a.stop();
+    h.start(P); await go(10 * MIN); await h.see(true); expect(h.orders).toEqual(["OFF", "ON"]);
+    await go(149 * MIN); expect(h.world.on).toBe(false);
+  });
+  it("evening with nobody home: on, paused, relit at the return", async () => {
+    const h = house({ occupied: true }); h.world.present = false; h.start({ ...P, everyEvening: true });
+    await go(6 * HOUR + 20 * MIN); expect(h.orders).toEqual(["ON", "OFF"]);
+    await go(HOUR); await h.see(true); expect(h.orders).toEqual(["ON", "OFF", "ON"]);
+    await go(100 * MIN); expect(h.orders).toEqual(["ON", "OFF", "ON", "OFF"]);
+  });
+  it("retries a failed relight", async () => {
+    const h = house(); h.start(P); await h.set(true); await h.see(false); await go(20 * MIN);
+    h.world.fail = true; await h.see(true); h.world.fail = false; await go(MIN); expect(h.world.on).toBe(true);
+  });
+  it("a sensor that never reported switches nothing off", async () => {
+    const h = house(); h.world.present = null; h.start(P); await h.set(true); await go(2 * HOUR); expect(h.orders).toEqual([]);
+  });
+});
+
 describe("season", () => {
   it("still acts on the last evening, then switches off once and is inert", async () => {
     vi.setSystemTime(new Date(2027, 0, 3, 17, 59));
@@ -167,5 +229,7 @@ describe("validate", () => {
     expect(bad({ light: "x" })).toThrow();
     expect(bad({ arrivalTime: "25:00" })).toThrow();
     expect(bad({ stays: "tree" })).toThrow();
+    expect(bad({ presence: "stays" })).toThrow();
+    expect(bad({ presence: "pir", absence: "0m" })).toThrow();
   });
 });
