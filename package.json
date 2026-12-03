@@ -1,0 +1,10 @@
+{
+  "name": "sowel-recipe-seasonal-light",
+  "version": "0.1.0",
+  "description": "A seasonal light: never on longer than a set time, switched on by itself the evening guests arrive, inert outside its season",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": { "build": "tsc", "typecheck": "tsc --noEmit", "test": "vitest run" },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.5.0", "vitest": "^2.1.9" },
+  "license": "AGPL-3.0"
+}

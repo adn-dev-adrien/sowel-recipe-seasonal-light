@@ -1,0 +1,18 @@
+{
+  "id": "seasonal-light",
+  "type": "recipe",
+  "name": "Seasonal light",
+  "version": "0.1.0",
+  "description": "A seasonal light (Christmas tree, garland): never on longer than a set time whoever switched it on, switched on by itself the evening guests arrive, inert outside its season.",
+  "icon": "TreePine",
+  "repo": "adn-dev-adrien/sowel-recipe-seasonal-light",
+  "author": "adn-dev-adrien",
+  "tags": ["light", "timer", "season", "guests"],
+  "i18n": {
+    "fr": {
+      "name": "Illumination saisonnière",
+      "description": "Une illumination de saison (sapin, guirlande) : jamais allumée plus longtemps que prévu, qui que ce soit qui l'allume ; allumée d'elle-même le soir d'une arrivée ; inerte hors saison."
+    }
+  },
+  "sowelVersion": ">=1.71.0"
+}

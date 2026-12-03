@@ -1,0 +1,141 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRecipe, isDay, type RecipeContext } from "./index.js";
+
+const HOUR = 3_600_000;
+const PARAMS = {
+  zone: "z", light: "tree", maxOn: "3h", stays: "stays", arrivalTime: "18:00",
+  seasonStart: "2026-12-03", seasonEnd: "2027-01-03",
+};
+
+function house(opts: { on?: boolean; arrival?: string } = {}) {
+  const world = { on: opts.on ?? false, arrival: opts.arrival ?? "", fail: false };
+  const state = new Map<string, unknown>();
+  const handlers = new Set<(e: Record<string, unknown>) => void>();
+  const orders: unknown[] = [];
+  const emit = () => handlers.forEach((h) => h({ equipmentId: "tree", alias: "state" }));
+  const ctx = {
+    eventBus: { onType: (_t: string, h: (e: Record<string, unknown>) => void) => { handlers.add(h); return () => handlers.delete(h); } },
+    equipmentManager: {
+      getByIdWithDetails: (id: string) => id === "tree"
+        ? { name: "Sapin", type: "light_onoff", dataBindings: [{ alias: "state", category: "light_state", value: world.on }], orderBindings: [{ alias: "state", category: "light_toggle" }] }
+        : id === "stays"
+          ? { name: "Séjours", type: "sensor", dataBindings: [{ alias: "arrival", value: world.arrival }], orderBindings: [] }
+          : null,
+    },
+    zoneManager: { getById: (id: string) => (id === "z" ? {} : null) },
+    state: { get: (k: string) => state.get(k) ?? null, set: (k: string, v: unknown) => void state.set(k, v), delete: (k: string) => void state.delete(k) },
+    log: () => {},
+    helpers: { parseDuration: (v: unknown) => parseInt(String(v), 10) * HOUR, formatDuration: (ms: number) => `${ms / HOUR}h` },
+    dispatchOrder: async (_id: string, _a: string, value: unknown) => {
+      orders.push(value);
+      if (world.fail) return { success: false, error: "offline" };
+      world.on = value === "ON";
+      emit();
+      return { success: true };
+    },
+  } as unknown as RecipeContext;
+  const set = async (on: boolean) => { world.on = on; emit(); await vi.advanceTimersByTimeAsync(0); };
+  const start = (p: Record<string, unknown> = PARAMS) => createRecipe().createInstance(p, ctx);
+  return { world, state, orders, ctx, set, start };
+}
+
+const go = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 10, 12, 0, 0)); });
+afterEach(() => vi.useRealTimers());
+
+describe("longest time on", () => {
+  it("switches off after 3 h, whoever switched it on", async () => {
+    const h = house(); h.start(); await h.set(true);
+    await go(3 * HOUR - 1000); expect(h.orders).toEqual([]);
+    await go(1000); expect(h.orders).toEqual(["OFF"]);
+    await go(5 * HOUR); expect(h.orders).toEqual(["OFF"]);
+  });
+  it("a repeated ON does not push the deadline back", async () => {
+    const h = house(); h.start(); await h.set(true);
+    await go(2 * HOUR); await h.set(true); await go(HOUR);
+    expect(h.orders).toEqual(["OFF"]);
+  });
+  it("off then on again starts a fresh window", async () => {
+    const h = house(); h.start(); await h.set(true);
+    await go(2 * HOUR); await h.set(false); await h.set(true);
+    await go(2 * HOUR); expect(h.orders).toEqual([]);
+    await go(HOUR); expect(h.orders).toEqual(["OFF"]);
+  });
+  it("counts from the start when it was already on", async () => {
+    const h = house({ on: true }); h.start(); await go(3 * HOUR);
+    expect(h.orders).toEqual(["OFF"]);
+  });
+  it("resumes the deadline across a restart, and cuts at once when it has passed", async () => {
+    const h = house(); const a = h.start(); await h.set(true); await go(2 * HOUR); a.stop();
+    h.start(); await go(HOUR); expect(h.orders).toEqual(["OFF"]);
+    await h.set(true); const n = h.orders.length;
+    const h2 = house({ on: true }); const b = h2.start(); await go(0); b.stop(); await go(4 * HOUR);
+    h2.start(); await go(0); expect(h2.orders).toEqual(["OFF"]);
+    expect(n).toBe(1);
+  });
+  it("retries every minute while the OFF fails", async () => {
+    const h = house(); h.start(); await h.set(true); h.world.fail = true;
+    await go(3 * HOUR + 2 * 60_000); expect(h.orders.length).toBeGreaterThanOrEqual(3);
+    h.world.fail = false; await go(60_000); expect(h.world.on).toBe(false);
+  });
+});
+
+describe("arrival evening", () => {
+  it("goes on at 18:00 the day of an arrival, off at 21:00, once", async () => {
+    const h = house({ arrival: "2026-12-10T16:00:00+01:00" }); h.start();
+    await go(6 * HOUR - 1000); expect(h.orders).toEqual([]);
+    await go(1000); expect(h.orders).toEqual(["ON"]);
+    await go(3 * HOUR); expect(h.orders).toEqual(["ON", "OFF"]);
+    await go(12 * HOUR); expect(h.orders).toEqual(["ON", "OFF"]);
+  });
+  it("a hand OFF at 18:05 is respected", async () => {
+    const h = house({ arrival: "2026-12-10T16:00:00+01:00" }); h.start();
+    await go(6 * HOUR + 5 * 60_000); await h.set(false); await go(2 * HOUR);
+    expect(h.orders).toEqual(["ON"]);
+  });
+  it("nothing on another day, or with no stay", async () => {
+    for (const arrival of ["2026-12-11T16:00:00+01:00", "2026-12-09T16:00:00+01:00", ""]) {
+      const h = house({ arrival }); const i = h.start(); await go(8 * HOUR); i.stop();
+      expect(h.orders).toEqual([]); vi.setSystemTime(new Date(2026, 11, 10, 12, 0, 0));
+    }
+  });
+  it("caught up within 30 min of a restart, not after", async () => {
+    vi.setSystemTime(new Date(2026, 11, 10, 18, 20));
+    const h = house({ arrival: "2026-12-10T16:00:00+01:00" }); h.start(); await go(0); expect(h.orders).toEqual(["ON"]);
+    vi.setSystemTime(new Date(2026, 11, 10, 18, 40));
+    const l = house({ arrival: "2026-12-10T16:00:00+01:00" }); l.start(); await go(HOUR); expect(l.orders).toEqual([]);
+  });
+  it("retries a failed ON", async () => {
+    const h = house({ arrival: "2026-12-10T16:00:00+01:00" }); h.start(); h.world.fail = true;
+    await go(6 * HOUR); h.world.fail = false; await go(60_000); expect(h.world.on).toBe(true);
+  });
+});
+
+describe("season", () => {
+  it("still acts on the last evening, then switches off once and is inert", async () => {
+    vi.setSystemTime(new Date(2027, 0, 3, 17, 59));
+    const h = house({ arrival: "2027-01-03T16:00:00+01:00" }); h.start();
+    await go(60_000); expect(h.orders).toEqual(["ON"]);
+    await go(3 * HOUR); await go(2 * HOUR); await h.set(true); // 23:00, on again
+    await go(2 * HOUR); expect(h.orders).toEqual(["ON", "OFF", "OFF"]);
+    await h.set(true); await go(10 * HOUR); expect(h.orders).toHaveLength(3);
+  });
+  it("does nothing before the first day", async () => {
+    vi.setSystemTime(new Date(2026, 11, 2, 12)); const h = house({ on: true }); h.start(); await go(5 * HOUR);
+    expect(h.orders).toEqual([]);
+  });
+});
+
+describe("validate", () => {
+  const bad = (p: Record<string, unknown>) => () => createRecipe().validate({ ...PARAMS, ...p }, house().ctx);
+  it("accepts the house's settings", () => expect(bad({})).not.toThrow());
+  it("refuses a bad date, a reversed season, an unknown light, a bad hour", () => {
+    expect(isDay("2026-02-30")).toBe(false);
+    expect(bad({ seasonEnd: "03/01/2027" })).toThrow();
+    expect(bad({ seasonEnd: "2026-01-03" })).toThrow();
+    expect(bad({ light: "x" })).toThrow();
+    expect(bad({ arrivalTime: "25:00" })).toThrow();
+    expect(bad({ stays: "tree" })).toThrow();
+  });
+});
