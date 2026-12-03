@@ -6,6 +6,10 @@
 //   2. at `arrivalTime`, it goes on when a stay arrives that day — or, with
 //      `everyEvening`, when the property is occupied.
 //
+//   3. with `presence`, it pauses when nobody has been seen for `absence`, and
+//      comes back with them — inside the same `maxOn` window. Switched off by
+//      hand, it stays off.
+//
 // One idempotent `tick()`, run on every state change and every minute. The
 // deadline lives in the instance state: neither a repeated ON nor a restart
 // pushes it back, and an OFF that failed is sent again a minute later because
@@ -55,7 +59,10 @@ interface RecipeSlotDef {
 const LIGHT_TYPES = ["light_onoff", "light_dimmable", "light_color", "switch"];
 const DEFAULT_MAX_ON = "3h";
 const DEFAULT_ARRIVAL_TIME = "18:00";
+const DEFAULT_ABSENCE = "20m";
 const TICK_MS = 60_000;
+/** After an order, nothing is decided until the plug had this long to report. */
+const SETTLE_MS = 10_000;
 /** How late the arrival lighting may still happen (Sowel was down at the hour). */
 const CATCH_UP_MIN = 30;
 
@@ -92,6 +99,21 @@ export function readOn(equipment: EquipmentDetails | null | undefined): boolean 
   if (typeof value === "string" && /^on$/i.test(value)) return true;
   if (typeof value === "string" && /^off$/i.test(value)) return false;
   return null;
+}
+
+/** true / false / null when the sensor has never reported. */
+export function readPresence(sensor: EquipmentDetails | null | undefined): boolean | null {
+  const value = presenceBinding(sensor)?.value;
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  return null;
+}
+
+function presenceBinding(sensor: EquipmentDetails | null | undefined) {
+  return (
+    sensor?.dataBindings.find((b) => b.category === "motion") ??
+    sensor?.dataBindings.find((b) => b.alias === "occupancy")
+  );
 }
 
 function toggleOrder(equipment: EquipmentDetails | null | undefined) {
@@ -149,6 +171,22 @@ export function createRecipe() {
       defaultValue: false,
     },
     {
+      id: "presence",
+      name: "Presence sensor",
+      description: "Off when nobody is there any more, on again when they come back within the longest time on",
+      type: "equipment",
+      required: false,
+      constraints: { equipmentType: "sensor", crossZone: true },
+    },
+    {
+      id: "absence",
+      name: "Absence delay",
+      description: "How long without presence before it is switched off",
+      type: "duration",
+      required: false,
+      defaultValue: DEFAULT_ABSENCE,
+    },
+    {
       id: "seasonStart",
       name: "First day",
       description: "First day of the season, YYYY-MM-DD",
@@ -182,6 +220,8 @@ export function createRecipe() {
           stays: { name: "Séjours", description: "Équipement « Séjours » de guestFlow, pour l'allumage le soir d'une arrivée" },
           arrivalTime: { name: "Heure d'allumage", description: "Heure d'allumage le jour d'une arrivée" },
           everyEvening: { name: "Chaque soir du séjour", description: "Allumée aussi à cette heure chaque soir où le logement est occupé" },
+          presence: { name: "Détecteur de présence", description: "Éteinte quand il n'y a plus personne, rallumée au retour pendant la durée maximale" },
+          absence: { name: "Délai d'absence", description: "Durée sans présence avant l'extinction" },
           seasonStart: { name: "Premier jour", description: "Premier jour de la saison (AAAA-MM-JJ)" },
           seasonEnd: { name: "Dernier jour", description: "Dernier jour de la saison, compris (AAAA-MM-JJ)" },
         },
@@ -212,6 +252,14 @@ export function createRecipe() {
           throw new Error(`"${stays.name}" has no "occupied" data`);
         }
       }
+      if (params.presence) {
+        const sensor = ctx.equipmentManager.getByIdWithDetails(String(params.presence));
+        if (!sensor) throw new Error("Presence sensor not found");
+        if (!presenceBinding(sensor)) throw new Error(`"${sensor.name}" does not report presence`);
+        if (!(ctx.helpers.parseDuration(params.absence || DEFAULT_ABSENCE) > 0)) {
+          throw new Error("Absence delay must be greater than zero");
+        }
+      }
       if (params.arrivalTime && !isTime(params.arrivalTime)) throw new Error("Arrival time must be HH:MM");
       if (!isDay(params.seasonStart) || !isDay(params.seasonEnd)) {
         throw new Error("First and last day must be dates, YYYY-MM-DD");
@@ -224,12 +272,15 @@ export function createRecipe() {
       const staysId = params.stays ? String(params.stays) : null;
       const maxOnMs = ctx.helpers.parseDuration(params.maxOn || DEFAULT_MAX_ON);
       const arrivalTime = isTime(params.arrivalTime) ? params.arrivalTime : DEFAULT_ARRIVAL_TIME;
+      const sensorId = params.presence ? String(params.presence) : null;
+      const absenceMs = ctx.helpers.parseDuration(params.absence || DEFAULT_ABSENCE);
       const everyEvening = params.everyEvening === true;
       const seasonStart = String(params.seasonStart);
       const seasonEnd = String(params.seasonEnd);
 
       let stopped = false;
       let sending = false;
+      let lastOrder: { on: boolean | null; at: number } = { on: null, at: 0 };
       let missed = false; // something changed while an order was in flight
       let offTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -244,10 +295,16 @@ export function createRecipe() {
         }
         const target = on ? "on" : "off";
         const value = order.enumValues?.find((v) => v.toLowerCase() === target) ?? target.toUpperCase();
+        const since = Date.now() - lastOrder.at;
+        if (lastOrder.on === on && since < TICK_MS) return false; // same order again: once a minute, the poll retries
+        lastOrder = { on, at: Date.now() };
         sending = true;
+        ctx.state.set("settleUntil", new Date(Date.now() + SETTLE_MS).toISOString());
         try {
           const res = await ctx.dispatchOrder(lightId, order.alias, value);
           if (res && res.success === false) throw new Error(res.error ?? "échec");
+          clearTimer();
+          if (!stopped) offTimer = setTimeout(run, SETTLE_MS);
           return true;
         } catch (err) {
           ctx.log(`${label} en échec — ${err instanceof Error ? err.message : String(err)}`, "warn");
@@ -276,6 +333,44 @@ export function createRecipe() {
         return expires;
       }
 
+      const stamp = (key: string): number => Date.parse(String(ctx.state.get(key) ?? ""));
+
+      function forgetPause(): void {
+        for (const key of ["pausedAt", "relitSeen", "absentSince"]) ctx.state.delete(key);
+      }
+
+      /** Ms left before nobody has been seen for `absence`; Infinity when somebody is there. */
+      function absenceLeft(now: number): number {
+        if (!sensorId || readPresence(ctx.equipmentManager.getByIdWithDetails(sensorId)) !== false) {
+          ctx.state.delete("absentSince");
+          return Infinity;
+        }
+        let since = stamp("absentSince");
+        if (Number.isNaN(since)) {
+          since = now;
+          ctx.state.set("absentSince", new Date(now).toISOString());
+        }
+        return since + absenceMs - now;
+      }
+
+      /** Off because nobody was there: true while the window is still open. */
+      function waitForReturn(now: number): boolean {
+        if (!sensorId || Number.isNaN(stamp("pausedAt"))) return false;
+        if (ctx.state.get("relitSeen") === true) return false; // relit, then off by hand
+        const remaining = stamp("timerExpiresAt") - now;
+        if (!(remaining > 0)) return false;
+        clearTimer();
+        offTimer = setTimeout(run, remaining);
+        ctx.state.set("summary", `Personne — éteinte, rallumée au retour jusqu'à ${clock(new Date(now + remaining))}`);
+        if (readPresence(ctx.equipmentManager.getByIdWithDetails(sensorId)) !== true) return true;
+        ctx.state.set("relighting", true);
+        void send(true).then((ok) => {
+          if (ok) ctx.log("Présence revenue — rallumée");
+          else ctx.state.delete("relighting");
+        });
+        return true;
+      }
+
       /** Is this a guest evening, at the hour or within the catch-up after it? */
       function eveningDue(now: Date): boolean {
         if (!staysId || ctx.state.get("arrivalDoneOn") === localDay(now)) return false;
@@ -300,9 +395,20 @@ export function createRecipe() {
         const today = localDay(now);
         const on = readOn(details());
 
+        const settling = stamp("settleUntil") - now.getTime();
+        if (settling > 0) {
+          if (on === true && ctx.state.get("relighting") === true) ctx.state.set("relitSeen", true);
+          clearTimer();
+          offTimer = setTimeout(run, settling);
+          return;
+        }
+        ctx.state.delete("settleUntil");
+        ctx.state.delete("relighting");
+
         if (today < seasonStart || today > seasonEnd) {
           clearTimer();
           ctx.state.delete("timerExpiresAt");
+          forgetPause();
           ctx.state.set("summary", today < seasonStart ? "Saison pas encore commencée" : "Saison terminée");
           // Once, and only for a season this instance has lived through.
           if (today > seasonEnd && ctx.state.get("inSeason") === true) {
@@ -315,6 +421,11 @@ export function createRecipe() {
         ctx.state.set("inSeason", true);
 
         if (eveningDue(now)) {
+          if (on !== true) {
+            // the evening opens its own window, counted from the order
+            ctx.state.set("timerExpiresAt", new Date(now.getTime() + maxOnMs).toISOString());
+            forgetPause();
+          }
           if (on === true || (await send(true))) {
             ctx.state.set("arrivalDoneOn", today);
             ctx.log(on === true ? "Soir de séjour — déjà allumée" : "Soir de séjour — allumée");
@@ -323,16 +434,27 @@ export function createRecipe() {
         }
 
         if (on === true) {
+          ctx.state.delete("pausedAt");
+          ctx.state.delete("relitSeen");
           const expires = deadline(now.getTime());
           const remaining = expires - now.getTime();
           ctx.state.set("summary", `Allumée — extinction à ${clock(new Date(expires))}`);
           clearTimer();
-          if (remaining > 0) {
-            offTimer = setTimeout(run, remaining);
+          const away = absenceLeft(now.getTime());
+          if (remaining > 0 && away > 0) {
+            offTimer = setTimeout(run, Math.min(remaining, away));
+          } else if (remaining > 0) {
+            ctx.state.set("pausedAt", now.toISOString());
+            if (await send(false)) {
+              ctx.state.delete("absentSince");
+              ctx.log(`Personne depuis ${ctx.helpers.formatDuration(absenceMs)} — éteinte`);
+            }
           } else if (await send(false)) {
             ctx.log(`Allumée depuis ${ctx.helpers.formatDuration(maxOnMs)} — éteinte`);
           }
         } else if (on === false) {
+          if (waitForReturn(now.getTime())) return; // no await: a stale reading must not reach the lines below
+          forgetPause();
           clearTimer();
           ctx.state.delete("timerExpiresAt");
           ctx.state.set("summary", "Éteinte");
@@ -346,7 +468,7 @@ export function createRecipe() {
       }
 
       const unsub = ctx.eventBus.onType("equipment.data.changed", (event) => {
-        if (event.equipmentId === lightId) run();
+        if (event.equipmentId === lightId || (sensorId && event.equipmentId === sensorId)) run();
       });
       const poll = setInterval(run, TICK_MS);
       ctx.log(`Recette démarrée — du ${seasonStart} au ${seasonEnd}, ${ctx.helpers.formatDuration(maxOnMs)} au plus`);

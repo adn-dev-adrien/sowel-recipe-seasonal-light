@@ -11,6 +11,9 @@ Pour un sapin de Noël ou une guirlande, pendant la saison choisie (premier et d
   l'heure dite ; jamais deux fois le même jour. Si elle est déjà allumée, rien ne change.
 - **Chaque soir du séjour** (option) — même allumage à la même heure chaque soir où « Séjours » annonce
   le logement occupé. Rien le soir du départ.
+- **Présence** (option) — éteinte quand le détecteur n'a vu personne pendant le délai choisi, rallumée
+  au retour tant que la durée maximale, comptée du premier allumage, n'est pas écoulée. Éteinte à la
+  main, elle n'est pas rallumée.
 - **Fin de saison** — la lumière est éteinte une fois, puis la recette n'agit plus.
 
 Le décompte est tenu par Sowel : si Sowel est arrêté, la prise reste dans son état jusqu'à son retour.

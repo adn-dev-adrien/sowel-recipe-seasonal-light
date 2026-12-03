@@ -1,6 +1,6 @@
 {
   "name": "sowel-recipe-seasonal-light",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A seasonal light: never on longer than a set time, switched on by itself the evening guests arrive, inert outside its season",
   "type": "module",
   "main": "dist/index.js",
